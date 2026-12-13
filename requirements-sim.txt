@@ -1,0 +1,10 @@
+# Simulator dependencies, including upstream transitive requirements.
+gym-pybullet-drones @ https://codeload.github.com/utiasDSL/gym-pybullet-drones/zip/6a790713fd074adefe2f706ba67ba9b0f3e1f27d
+numpy>=1.24,<2
+pybullet==3.2.7
+gymnasium>=0.28,<0.29
+scipy>=1.10
+transforms3d>=0.4
+Pillow>=10
+# The pinned simulator still imports pkg_resources.
+setuptools<81

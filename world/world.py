@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -8,16 +8,19 @@ import pybullet as p
 
 from world.config import ArenaConfig
 
-from world.models import CarModel
+from world.models.building import ASSETS
 
 from world.objects import (
     DynamicObject,
-    LinearTrajectory,
     Obstacle,
-    WaypointTrajectory,
 )
 
 from world.scenarios import make_scenario
+from world.weather import WindField
+from world.rain_visuals import RainVisuals
+from world.power_lines import generate_power_lines
+from world.roads import road_layout
+from world.traffic import generate_traffic
 
 
 Point3D = Tuple[
@@ -53,6 +56,8 @@ class EnvironmentSnapshot:
 
     static_obstacles: list
     dynamic_obstacles: list
+    simulation_time: float = 0.0
+    weather: dict | None = None
 
 
 class SimulationWorld:
@@ -85,6 +90,11 @@ class SimulationWorld:
         config.validate()
 
         self.config = config
+        self.wind = WindField(config.weather)
+        self.power_lines = []
+        self.decoration_ids = []
+        self.rain_visuals = None
+        self.simulation_time = 0.0
 
         self.client_id = int(
             client_id
@@ -120,6 +130,10 @@ class SimulationWorld:
         """
 
         self.config.validate()
+        if self.spawned:
+            self.remove_bodies()
+        self.wind = WindField(self.config.weather)
+        self.simulation_time = 0.0
 
         rng = np.random.default_rng(
             self.config.seed
@@ -136,9 +150,9 @@ class SimulationWorld:
             )
         )
 
-        self.dynamic_objects = (
-            self._generate_dynamic_objects()
-        )
+        self.power_lines, poles = generate_power_lines(self.config, self.static_obstacles, self.wind)
+        self.static_obstacles.extend(poles)
+        self.dynamic_objects = self._generate_dynamic_objects()
 
         self.generated = True
         self.spawned = False
@@ -166,9 +180,10 @@ class SimulationWorld:
 
         if not self.generated:
             self.generate()
+        if self.spawned:
+            return
 
-        if create_floor:
-            self._spawn_floor()
+        self._spawn_floor(create_collision=create_floor)
 
         for obstacle in (
             self.static_obstacles
@@ -184,6 +199,11 @@ class SimulationWorld:
                 self.client_id
             )
 
+        for span in self.power_lines:
+            span.spawn(self.client_id)
+        if p.getConnectionInfo(physicsClientId=self.client_id)["connectionMethod"] == p.GUI:
+            self.rain_visuals = RainVisuals(self.client_id, self.config.weather.effective_rain_seed)
+        self.simulation_time = 0.0
         self.spawned = True
 
     # =========================================================
@@ -202,6 +222,15 @@ class SimulationWorld:
 
         if not self.spawned:
             return
+
+        if not np.isfinite(simulation_time) or simulation_time < 0:
+            raise ValueError("simulation_time must be finite and non-negative")
+
+        self.simulation_time = float(simulation_time)
+        if self.rain_visuals is not None:
+            self.rain_visuals.update(self.config.weather, simulation_time)
+        for span in self.power_lines:
+            span.update(simulation_time, self.client_id)
 
         for dynamic_object in (
             self.dynamic_objects
@@ -273,7 +302,14 @@ class SimulationWorld:
                 dynamic_object.export()
                 for dynamic_object
                 in self.dynamic_objects
-            ],
+            ] + [span.export() for span in self.power_lines],
+            simulation_time=self.simulation_time,
+            weather={"enabled": self.config.weather.enabled or self.config.weather.rain_intensity > 0,
+                     "wind_enabled": self.config.weather.enabled,
+                     "rain_seed": self.config.weather.effective_rain_seed,
+                     "config": asdict(self.config.weather),
+                     "wind_at_start": self.wind.velocity(self.config.start, self.simulation_time).tolist(),
+                     "mean_velocity": list(self.config.weather.wind_velocity)},
         )
 
     # =========================================================
@@ -313,6 +349,11 @@ class SimulationWorld:
         else:
             self.remove_bodies()
 
+        self.wind = WindField(self.config.weather)
+        for span in self.power_lines:
+            span.wind = self.wind
+            span.reset()
+
         if regenerate:
             self.generate()
 
@@ -343,6 +384,8 @@ class SimulationWorld:
 
             return
 
+        if self.rain_visuals is not None:
+            self.rain_visuals.clear()
         existing_body_ids = {
             p.getBodyUniqueId(
                 index,
@@ -360,7 +403,7 @@ class SimulationWorld:
             )
         }
 
-        body_ids = []
+        body_ids = list(self.decoration_ids)
 
         if self.floor_id is not None:
             body_ids.append(
@@ -386,6 +429,8 @@ class SimulationWorld:
                     dynamic_object.body_id
                 )
 
+        for span in self.power_lines:
+            body_ids.extend(span.body_ids)
         for body_id in body_ids:
             if body_id in existing_body_ids:
                 p.removeBody(
@@ -410,6 +455,10 @@ class SimulationWorld:
         """
 
         self.floor_id = None
+        self.rain_visuals = None
+        self.decoration_ids.clear()
+        for span in self.power_lines:
+            span.body_ids.clear()
 
         for obstacle in (
             self.static_obstacles
@@ -446,48 +495,13 @@ class SimulationWorld:
                 "position должен содержать 3 координаты."
             )
 
-        minimum_distance = float(
-            "inf"
-        )
-
-        snapshot = self.snapshot()
-
-        obstacles = (
-            snapshot.static_obstacles
-            + snapshot.dynamic_obstacles
-        )
-
-        for obstacle in obstacles:
-            aabb_min = np.asarray(
-                obstacle["aabb_min"],
-                dtype=float,
-            )
-
-            aabb_max = np.asarray(
-                obstacle["aabb_max"],
-                dtype=float,
-            )
-
-            closest_point = np.minimum(
-                np.maximum(
-                    point,
-                    aabb_min,
-                ),
-                aabb_max,
-            )
-
-            distance = float(
-                np.linalg.norm(
-                    point
-                    - closest_point
-                )
-            )
-
-            minimum_distance = min(
-                minimum_distance,
-                distance,
-            )
-
+        minimum_distance = float("inf")
+        for obstacle in self.static_obstacles + self.dynamic_objects:
+            low, high = obstacle.aabb
+            distance = float(np.linalg.norm(np.maximum(np.maximum(low - point, point - high), 0)))
+            minimum_distance = min(minimum_distance, distance)
+        for span in self.power_lines:
+            minimum_distance = min(minimum_distance, span.distance(point))
         return minimum_distance
 
     def check_collision(
@@ -526,308 +540,35 @@ class SimulationWorld:
     # FLOOR
     # =========================================================
 
-    def _spawn_floor(
-        self,
-    ) -> None:
-        """
-        Создать простой floor.
+    def _spawn_floor(self, create_collision=True):
+        sx, sy, _ = self.config.size
+        collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=[sx/2, sy/2, .05],
+                                            physicsClientId=self.client_id) if create_collision else -1
+        visual = p.createVisualShape(p.GEOM_BOX, halfExtents=[sx/2, sy/2, .05],
+                                     rgbaColor=[1,1,1,1] if self.config.detailed_visuals else [.7,.7,.7,1],
+                                     physicsClientId=self.client_id)
+        self.floor_id = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=collision,
+                                          baseVisualShapeIndex=visual, basePosition=[sx/2,sy/2,-.049],
+                                          physicsClientId=self.client_id)
+        if not self.config.detailed_visuals:
+            return
+        texture = p.loadTexture(str(ASSETS / "ground.png"), physicsClientId=self.client_id)
+        p.changeVisualShape(self.floor_id, -1, textureUniqueId=texture, physicsClientId=self.client_id)
+        roads = road_layout(self.config)
+        if not roads:
+            return
+        asphalt = p.loadTexture(str(ASSETS / "asphalt.png"), physicsClientId=self.client_id)
+        for road in roads:
+            dimensions = [sx,sy,.002]
+            dimensions[road.cross_axis] = road.high-road.low
+            center = [sx/2,sy/2,.003 + road.axis*.001]
+            center[road.cross_axis] = road.center
+            shape = p.createVisualShape(p.GEOM_BOX, halfExtents=np.array(dimensions)/2,
+                                         rgbaColor=[1,1,1,1], physicsClientId=self.client_id)
+            body = p.createMultiBody(baseMass=0,baseVisualShapeIndex=shape,basePosition=center,
+                                     physicsClientId=self.client_id)
+            p.changeVisualShape(body,-1,textureUniqueId=asphalt,physicsClientId=self.client_id)
+            self.decoration_ids.append(body)
 
-        Используется только если SimulationWorld
-        запускается самостоятельно.
-
-        В Base3DEnv вызывается:
-
-            create_floor=False
-        """
-
-        size_x = float(
-            self.config.size[0]
-        )
-
-        size_y = float(
-            self.config.size[1]
-        )
-
-        half_height = 0.05
-
-        collision_shape = (
-            p.createCollisionShape(
-                p.GEOM_BOX,
-
-                halfExtents=[
-                    size_x / 2.0,
-                    size_y / 2.0,
-                    half_height,
-                ],
-
-                physicsClientId=(
-                    self.client_id
-                ),
-            )
-        )
-
-        visual_shape = (
-            p.createVisualShape(
-                p.GEOM_BOX,
-
-                halfExtents=[
-                    size_x / 2.0,
-                    size_y / 2.0,
-                    half_height,
-                ],
-
-                rgbaColor=[
-                    0.70,
-                    0.70,
-                    0.70,
-                    1.0,
-                ],
-
-                physicsClientId=(
-                    self.client_id
-                ),
-            )
-        )
-
-        self.floor_id = (
-            p.createMultiBody(
-                baseMass=0.0,
-
-                baseCollisionShapeIndex=(
-                    collision_shape
-                ),
-
-                baseVisualShapeIndex=(
-                    visual_shape
-                ),
-
-                basePosition=[
-                    size_x / 2.0,
-                    size_y / 2.0,
-                    -half_height,
-                ],
-
-                physicsClientId=(
-                    self.client_id
-                ),
-            )
-        )
-
-    # =========================================================
-    # DYNAMIC OBJECTS
-    # =========================================================
-
-    def _generate_dynamic_objects(
-        self,
-    ) -> List[DynamicObject]:
-        """
-        Создать динамические объекты.
-
-        Сейчас:
-
-        - car
-        - pedestrian
-
-        Машина:
-            visual = OBJ CarModel
-            collision = один box
-            движение = LinearTrajectory
-
-        Пешеход:
-            простой cylinder
-            движение = WaypointTrajectory
-        """
-
-        if not (
-            self.config.enable_dynamic_objects
-        ):
-            return []
-
-        size_x = float(
-            self.config.size[0]
-        )
-
-        size_y = float(
-            self.config.size[1]
-        )
-
-        dynamic_objects: List[
-            DynamicObject
-        ] = []
-
-        # -----------------------------------------------------
-        # Cars
-        # -----------------------------------------------------
-
-        for index in range(
-            self.config.num_cars
-        ):
-            y = (
-                size_y
-                * (
-                    0.20
-                    + 0.12
-                    * index
-                )
-            )
-
-            y = max(
-                0.6,
-                min(
-                    y,
-                    size_y - 0.6,
-                ),
-            )
-
-            car_length = 1.8
-            car_width = 0.9
-            car_height = 0.8
-
-            car_model = CarModel(
-                length=car_length,
-                width=car_width,
-                height=car_height,
-            )
-
-            #
-            # Центр box находится на половине
-            # высоты машины.
-            #
-            car_z = (
-                car_height
-                / 2.0
-            )
-
-            car = DynamicObject(
-                kind="car",
-
-                geometry="box",
-
-                dimensions=(
-                    car_model.bounding_dimensions
-                ),
-
-                trajectory=(
-                    LinearTrajectory(
-                        start=[
-                            0.8,
-                            y,
-                            car_z,
-                        ],
-
-                        end=[
-                            max(
-                                0.8,
-                                size_x - 0.8,
-                            ),
-                            y,
-                            car_z,
-                        ],
-
-                        speed=1.5,
-
-                        loop=True,
-                    )
-                ),
-
-                model=car_model,
-
-                color=(
-                    0.10,
-                    0.25,
-                    0.80,
-                    1.0,
-                ),
-            )
-
-            dynamic_objects.append(
-                car
-            )
-
-        # -----------------------------------------------------
-        # Pedestrians
-        # -----------------------------------------------------
-
-        for index in range(
-            self.config.num_pedestrians
-        ):
-            x = (
-                size_x
-                * (
-                    0.25
-                    + 0.08
-                    * index
-                )
-            )
-
-            x = max(
-                0.5,
-                min(
-                    x,
-                    size_x - 0.5,
-                ),
-            )
-
-            start_y = min(
-                0.6,
-                size_y / 2.0,
-            )
-
-            end_y = max(
-                start_y,
-                size_y - 0.6,
-            )
-
-            pedestrian_height = 1.70
-
-            pedestrian = DynamicObject(
-                kind="pedestrian",
-
-                geometry="cylinder",
-
-                dimensions=np.asarray(
-                    [
-                        0.45,
-                        0.45,
-                        pedestrian_height,
-                    ],
-                    dtype=float,
-                ),
-
-                trajectory=(
-                    WaypointTrajectory(
-                        waypoints=[
-                            [
-                                x,
-                                start_y,
-                                pedestrian_height
-                                / 2.0,
-                            ],
-
-                            [
-                                x,
-                                end_y,
-                                pedestrian_height
-                                / 2.0,
-                            ],
-                        ],
-
-                        speed=1.0,
-
-                        loop=True,
-                    )
-                ),
-
-                color=(
-                    0.85,
-                    0.45,
-                    0.15,
-                    1.0,
-                ),
-            )
-
-            dynamic_objects.append(
-                pedestrian
-            )
-
-        return dynamic_objects
+    def _generate_dynamic_objects(self) -> List[DynamicObject]:
+        return generate_traffic(self.config, self.static_obstacles, self.power_lines)

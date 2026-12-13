@@ -12,6 +12,29 @@ world:
   enable_dynamic_objects: true
   num_cars: 0
   num_pedestrians: 0
+  num_birds: 0
+  bird_height: 4.0
+  bird_speed: 1.5
+  bird_diameter: 0.20
+  bird_lane_spacing: 1.0
+  dynamic_clearance: 0.25
+  enable_power_lines: false
+  num_power_lines: 2
+  power_line_spacing: 5.0
+  power_pole_road_offset: 0.35
+  detailed_visuals: true
+  weather:
+    enabled: false
+    wind_velocity: [0.0, 2.0, 0.0]
+    gust_amplitude: 0.6
+    gust_frequency: 0.25
+    turbulence: 0.15
+    seed: 42
+    rain_intensity: 0.0
+    rain_randomness: 0.6
+    rain_seed: null
+    rain_force_n: 0.006
+    rain_impact_radius_m: 0.012
 
 env:
   episode_length: 13.0
@@ -20,6 +43,8 @@ env:
 
   # false = та же сцена после reset; true = новая сцена с новым seed.
   regenerate_world_on_reset: false
+  metrics_dir: results/training
+  save_trajectory: false
 
 training:
   total_timesteps: 5500000

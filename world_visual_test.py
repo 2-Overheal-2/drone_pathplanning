@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from dataclasses import replace
 
 import pybullet as p
 import pybullet_data
@@ -313,6 +314,9 @@ def main() -> None:
         ],
     )
 
+    parser.add_argument("--birds", type=int, default=0)
+    parser.add_argument("--bird-height", type=float, default=4.)
+    parser.add_argument("--line-spacing", type=float, default=5.)
     args = parser.parse_args()
 
     if args.scenario == "city":
@@ -320,6 +324,10 @@ def main() -> None:
 
     else:
         config = make_forest_config()
+
+    config = replace(config, num_birds=args.birds, bird_height=args.bird_height,
+                     power_line_spacing=args.line_spacing,
+                     enable_dynamic_objects=config.enable_dynamic_objects or args.birds > 0)
 
     #
     # Подключение сделано практически так же,

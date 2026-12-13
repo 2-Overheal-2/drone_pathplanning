@@ -5,7 +5,9 @@ import time
 
 import pybullet as p
 
-from planners import DirectPlanner, PlannerAdapter
+from planners.direct import DirectPlanner
+from planners.adapter import PlannerAdapter
+from utils.weather_cli import add_rain_arguments, weather_from_args
 from world import ArenaConfig, SimulationWorld
 
 
@@ -44,12 +46,25 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cars", type=int, default=1)
     parser.add_argument("--pedestrians", type=int, default=1)
+    parser.add_argument("--birds", type=int, default=0)
+    parser.add_argument("--bird-height", type=float, default=4.)
+    parser.add_argument("--bird-speed", type=float, default=1.5)
+    parser.add_argument("--line-spacing", type=float, default=5.)
+    parser.add_argument("--wind", nargs=3, type=float, default=None, metavar=("VX", "VY", "VZ"))
+    parser.add_argument("--gust", type=float, default=.6)
+    add_rain_arguments(parser)
+    parser.add_argument("--power-lines", type=int, default=0)
+    parser.add_argument("--simple-visuals", action="store_true")
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--duration", type=float, default=30.)
     parser.add_argument(
         "--direct-path",
         action="store_true",
         help="Показать тестовый прямой путь start -> goal.",
     )
     args = parser.parse_args()
+    if not 0 < args.duration < float("inf"):
+        parser.error("--duration must be finite and positive")
 
     sx, sy, sz = args.size
     start = (max(0.5, sx * 0.05), max(0.5, sy * 0.05), min(1.5, sz * 0.25))
@@ -62,12 +77,18 @@ def main():
         seed=args.seed,
         start=start,
         goal=goal,
-        enable_dynamic_objects=(args.cars + args.pedestrians) > 0,
+        enable_dynamic_objects=(args.cars + args.pedestrians + args.birds) > 0,
         num_cars=args.cars,
         num_pedestrians=args.pedestrians,
+        num_birds=args.birds, bird_height=args.bird_height, bird_speed=args.bird_speed,
+        power_line_spacing=args.line_spacing,
+        enable_power_lines=args.power_lines > 0,
+        num_power_lines=args.power_lines,
+        detailed_visuals=not args.simple_visuals,
+        weather=weather_from_args(args),
     )
 
-    client_id = p.connect(p.GUI)
+    client_id = p.connect(p.DIRECT if args.headless else p.GUI)
     if client_id < 0:
         raise RuntimeError("Не удалось подключиться к PyBullet GUI.")
 
@@ -104,10 +125,11 @@ def main():
     dt = 1.0 / 240.0
 
     try:
-        while p.isConnected(client_id):
+        while p.isConnected(client_id) and simulation_time < args.duration:
             world.update(simulation_time)
             p.stepSimulation(physicsClientId=client_id)
-            time.sleep(dt)
+            if not args.headless:
+                time.sleep(dt)
             simulation_time += dt
     except KeyboardInterrupt:
         pass

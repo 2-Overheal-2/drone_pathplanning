@@ -18,7 +18,7 @@ def make_eval_env(config: dict, render: bool, record: bool):
     env_cfg = config["env"]
 
     def _init():
-        return Base3DEnv(
+        env = Base3DEnv(
             initial_xyzs=np.asarray([world_config.start], dtype=float),
             gui=render,
             record=record,
@@ -27,7 +27,12 @@ def make_eval_env(config: dict, render: bool, record: bool):
             ctrl_freq=int(env_cfg["ctrl_freq"]),
             episode_length=float(env_cfg["episode_length"]),
             regenerate_world_on_reset=False,
+            metrics_dir=env_cfg.get("metrics_dir", "results/evaluation"),
+            save_trajectory=bool(env_cfg.get("save_trajectory", True)),
         )
+        env.metrics.algorithm = "PPO"
+        env.metrics.algorithm_type = "policy"
+        return env
 
     return _init
 

@@ -761,6 +761,7 @@ class DynamicObject:
     model: ObjectModel | None = None
 
     body_id: int | None = None
+    motion_bounds: tuple | None = None
 
     position: np.ndarray = field(
         default_factory=lambda: np.zeros(
@@ -965,7 +966,16 @@ class DynamicObject:
             self.aabb
         )
 
+        motion = {}
+        if self.motion_bounds is not None:
+            motion = {"swept_aabb_min": np.asarray(self.motion_bounds[0]).tolist(),
+                      "swept_aabb_max": np.asarray(self.motion_bounds[1]).tolist()}
+        if isinstance(self.trajectory, LinearTrajectory):
+            motion["trajectory"] = {"type": "linear_ping_pong", "start": self.trajectory.start.tolist(),
+                                    "end": self.trajectory.end.tolist(), "speed": self.trajectory.speed,
+                                    "loop": self.trajectory.loop}
         return {
+            **motion,
             "type": self.geometry,
             "kind": self.kind,
 

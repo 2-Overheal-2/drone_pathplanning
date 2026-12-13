@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+import math
+from world.weather import WeatherConfig
 from typing import Tuple
 
 
@@ -105,6 +107,17 @@ class ArenaConfig:
 
     power_wire_radius: float = 0.025
 
+    power_wire_segments: int = 20
+    power_wire_sag: float = 0.35
+    power_wire_max_sway: float = 0.65
+    power_wire_frequency: float = 0.8
+    power_wire_damping: float = 0.12
+    power_wire_wind_gain: float = 0.025
+    power_line_spacing: float = 5.0
+    power_pole_road_offset: float = 0.35
+    weather: WeatherConfig = field(default_factory=WeatherConfig)
+    detailed_visuals: bool = True
+
     # =========================================================
     # FOREST
     # =========================================================
@@ -143,6 +156,12 @@ class ArenaConfig:
     num_cars: int = 0
 
     num_pedestrians: int = 0
+    num_birds: int = 0
+    bird_diameter: float = 0.20
+    bird_height: float = 4.0
+    bird_speed: float = 1.5
+    bird_lane_spacing: float = 1.0
+    dynamic_clearance: float = 0.25
 
     # =========================================================
     # VALIDATION
@@ -156,6 +175,7 @@ class ArenaConfig:
         self._validate_power_lines()
         self._validate_forest()
         self._validate_dynamic()
+        self.weather.validate()
 
     def _validate_arena(
         self,
@@ -275,17 +295,30 @@ class ArenaConfig:
     def _validate_power_lines(
         self,
     ) -> None:
+        if not isinstance(self.power_wire_segments, int) or not 4 <= self.power_wire_segments <= 128:
+            raise ValueError("power_wire_segments must be an integer in [4, 128]")
+        for name in ("power_wire_sag", "power_wire_max_sway", "power_wire_wind_gain",
+                     "power_line_spacing", "power_pole_road_offset"):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if not math.isfinite(self.power_wire_frequency) or self.power_wire_frequency <= 0:
+            raise ValueError("power_wire_frequency must be finite and positive")
+        if not 0 < self.power_wire_damping < 1:
+            raise ValueError("power_wire_damping must be in (0, 1)")
         if self.num_power_lines < 0:
             raise ValueError(
                 "num_power_lines не может быть отрицательным."
             )
 
-        if self.power_pole_diameter <= 0.0:
+        if not isinstance(self.num_power_lines, int):
+            raise ValueError("num_power_lines must be an integer")
+
+        if not math.isfinite(self.power_pole_diameter) or self.power_pole_diameter <= 0.0:
             raise ValueError(
                 "power_pole_diameter должен быть > 0."
             )
 
-        if self.power_wire_radius <= 0.0:
+        if not math.isfinite(self.power_wire_radius) or self.power_wire_radius <= 0.0:
             raise ValueError(
                 "power_wire_radius должен быть > 0."
             )
@@ -346,6 +379,17 @@ class ArenaConfig:
     def _validate_dynamic(
         self,
     ) -> None:
+        for name in ("num_cars", "num_pedestrians", "num_birds"):
+            if not isinstance(getattr(self, name), int) or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        for name in ("bird_diameter", "bird_height", "bird_speed", "bird_lane_spacing"):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if not math.isfinite(self.dynamic_clearance) or self.dynamic_clearance < 0:
+            raise ValueError("dynamic_clearance must be finite and non-negative")
+        if self.enable_dynamic_objects and self.num_birds:
+            if not self.bird_diameter / 2 < self.bird_height < self.size[2] - self.bird_diameter / 2:
+                raise ValueError("bird_height must keep the entire bird inside the arena")
         if self.num_cars < 0:
             raise ValueError(
                 "num_cars не может быть отрицательным."
@@ -410,7 +454,7 @@ class ArenaConfig:
             value_range[1]
         )
 
-        if minimum <= 0.0:
+        if not math.isfinite(minimum) or not math.isfinite(maximum) or minimum <= 0.0:
             raise ValueError(
                 f"{name}: minimum должен быть > 0."
             )

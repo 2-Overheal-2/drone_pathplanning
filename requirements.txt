@@ -1,15 +1,11 @@
-git+https://github.com/openai/gym.git@dcd185843a62953e27c2d54dc8c2d647d604b635
-git+https://github.com/benelot/pybullet-gym.git@bc68201c8101c4e30dde95f425647a0709ee2f29
-git+https://github.com/utiasDSL/gym-pybullet-drones.git@6a790713fd074adefe2f706ba67ba9b0f3e1f27d
+-r requirements-sim.txt
 opencv-python==4.10.0.84
 # Core ML libraries
 torch>=1.12.0
 numpy>=1.21.0
 
 # Reinforcement Learning
-stable-baselines3>=2.0.0
-gymnasium>=0.28.0
-gym>=0.21.0
+stable-baselines3>=2.0.0,<2.1
 
 # Physics simulation
 pybullet>=3.2.0

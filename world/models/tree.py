@@ -1,226 +1,52 @@
-from __future__ import annotations
-
-from typing import Sequence
-
+"""Faceted foliage and bark atlas with separate simplified collisions."""
 import numpy as np
 import pybullet as p
-
 from world.models.base import ObjectModel
+from world.models.building import ASSETS
 
 
 class TreeModel(ObjectModel):
-    """
-    Low-poly дерево.
-
-    Состав:
-    - cylinder trunk;
-    - две sphere crown.
-
-    Сферы используются намеренно:
-    геометрия очень простая и дешёвая.
-    """
-
-    def __init__(
-        self,
-        height: float,
-        trunk_diameter: float,
-        crown_diameter: float,
-        trunk_color: Sequence[float] = (
-            0.30,
-            0.18,
-            0.07,
-            1.0,
-        ),
-        crown_color: Sequence[float] = (
-            0.16,
-            0.42,
-            0.14,
-            1.0,
-        ),
-    ):
-        self.height = float(
-            height
-        )
-
-        self.trunk_diameter = float(
-            trunk_diameter
-        )
-
-        self.crown_diameter = float(
-            crown_diameter
-        )
-
-        self.trunk_color = tuple(
-            trunk_color
-        )
-
-        self.crown_color = tuple(
-            crown_color
-        )
-
-        if min(
-            self.height,
-            self.trunk_diameter,
-            self.crown_diameter,
-        ) <= 0.0:
-            raise ValueError(
-                "Размеры дерева должны быть > 0."
-            )
+    def __init__(self, height, trunk_diameter, crown_diameter,
+                 trunk_color=(1,1,1,1), crown_color=(1,1,1,1), detailed=True):
+        self.height, self.trunk_diameter, self.crown_diameter = map(float, (height,trunk_diameter,crown_diameter))
+        self.trunk_color, self.crown_color = tuple(trunk_color), tuple(crown_color)
+        self.detailed = detailed
+        if not np.isfinite([height,trunk_diameter,crown_diameter]).all() or min(height,trunk_diameter,crown_diameter) <= 0:
+            raise ValueError('Tree dimensions must be finite and positive')
 
     @property
-    def kind(self) -> str:
-        return "tree"
+    def kind(self):
+        return 'tree'
 
     @property
-    def bounding_dimensions(
-        self,
-    ) -> np.ndarray:
+    def bounding_dimensions(self):
+        return np.array([max(self.trunk_diameter,self.crown_diameter)]*2+[self.height])
 
-        width = max(
-            self.trunk_diameter,
-            self.crown_diameter,
-        )
-
-        return np.asarray(
-            [
-                width,
-                width,
-                self.height,
-            ],
-            dtype=float,
-        )
-
-    def spawn(
-        self,
-        client_id: int,
-        position,
-        orientation=(
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-        ),
-        mass: float = 0.0,
-    ) -> int:
-
-        trunk_height = (
-            self.height
-            * 0.58
-        )
-
-        trunk_radius = (
-            self.trunk_diameter
-            / 2.0
-        )
-
-        crown_radius = min(
-            self.crown_diameter / 2.0,
-            self.height * 0.24,
-        )
-
-        trunk_z = (
-            -self.height / 2.0
-            + trunk_height / 2.0
-        )
-
-        upper_crown_z = (
-            self.height / 2.0
-            - crown_radius
-        )
-
-        lower_crown_z = (
-            upper_crown_z
-            - crown_radius * 0.85
-        )
-
-        shape_types = [
-            p.GEOM_CYLINDER,
-            p.GEOM_SPHERE,
-            p.GEOM_SPHERE,
-        ]
-
-        radii = [
-            trunk_radius,
-            crown_radius * 0.90,
-            crown_radius,
-        ]
-
-        lengths = [
-            trunk_height,
-            0.0,
-            0.0,
-        ]
-
-        half_extents = [
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-        ]
-
-        positions = [
-            [
-                0.0,
-                0.0,
-                trunk_z,
-            ],
-            [
-                -crown_radius * 0.20,
-                0.0,
-                lower_crown_z,
-            ],
-            [
-                crown_radius * 0.15,
-                0.0,
-                upper_crown_z,
-            ],
-        ]
-
-        orientations = [
-            [0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
-
-        collision = (
-            p.createCollisionShapeArray(
-                shapeTypes=shape_types,
-                radii=radii,
-                halfExtents=half_extents,
-                lengths=lengths,
-                collisionFramePositions=positions,
-                collisionFrameOrientations=orientations,
-                physicsClientId=client_id,
-            )
-        )
-
-        visual = (
-            p.createVisualShapeArray(
-                shapeTypes=shape_types,
-                radii=radii,
-                halfExtents=half_extents,
-                lengths=lengths,
-                visualFramePositions=positions,
-                visualFrameOrientations=orientations,
-                rgbaColors=[
-                    list(
-                        self.trunk_color
-                    ),
-                    list(
-                        self.crown_color
-                    ),
-                    list(
-                        self.crown_color
-                    ),
-                ],
-                physicsClientId=client_id,
-            )
-        )
-
-        return p.createMultiBody(
-            baseMass=float(mass),
-            baseCollisionShapeIndex=collision,
-            baseVisualShapeIndex=visual,
-            basePosition=list(position),
-            baseOrientation=list(orientation),
-            physicsClientId=client_id,
-        )
+    def spawn(self, client_id, position, orientation=(0,0,0,1), mass=0.):
+        h, d = self.height, self.crown_diameter
+        positions = [[0,0,-h*.25],[0,0,h*.03],[0,0,h*.30]]
+        scales = [[self.trunk_diameter,self.trunk_diameter,h*.5],[d,d,h*.5],[d*.75,d*.75,h*.4]]
+        if self.detailed:
+            visual = p.createVisualShapeArray(
+                shapeTypes=[p.GEOM_MESH]*3,
+                fileNames=[str(ASSETS/'trunk.obj'),str(ASSETS/'crown.obj'),str(ASSETS/'crown.obj')],
+                meshScales=scales, visualFramePositions=positions,
+                rgbaColors=[self.trunk_color,self.crown_color,self.crown_color], physicsClientId=client_id)
+        else:
+            visual = p.createVisualShapeArray(
+                shapeTypes=[p.GEOM_CYLINDER,p.GEOM_BOX,p.GEOM_BOX],
+                radii=[self.trunk_diameter/2,0,0], lengths=[h*.5,0,0],
+                halfExtents=[[0,0,0],np.array(scales[1])/2,np.array(scales[2])/2],
+                visualFramePositions=positions, rgbaColors=[[.4,.25,.1,1],[.2,.5,.2,1],[.2,.5,.2,1]],
+                physicsClientId=client_id)
+        collision = p.createCollisionShapeArray(
+            shapeTypes=[p.GEOM_CYLINDER,p.GEOM_BOX,p.GEOM_BOX],
+            radii=[self.trunk_diameter/2,0,0], lengths=[h*.5,0,0],
+            halfExtents=[[0,0,0],np.array(scales[1])/2,np.array(scales[2])/2],
+            collisionFramePositions=positions, physicsClientId=client_id)
+        body = p.createMultiBody(baseMass=mass,baseCollisionShapeIndex=collision,baseVisualShapeIndex=visual,
+                                 basePosition=position,baseOrientation=orientation,physicsClientId=client_id)
+        if self.detailed:
+            texture = p.loadTexture(str(ASSETS/'tree.png'),physicsClientId=client_id)
+            p.changeVisualShape(body,-1,textureUniqueId=texture,physicsClientId=client_id)
+        return body

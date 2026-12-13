@@ -6,6 +6,8 @@ import numpy as np
 
 from world.config import ArenaConfig
 from world.objects import Obstacle
+from world.models import BuildingModel, TreeModel
+from world.roads import blocks_road
 
 
 Block = Tuple[
@@ -515,6 +517,7 @@ class CityScenario:
 
         return Obstacle(
             kind="building",
+            model=BuildingModel(width, depth, height, color=(.8 + shade * .3, .85 + shade * .2, 1., 1.)) if config.detailed_visuals else None,
 
             geometry="box",
 
@@ -655,10 +658,9 @@ class ForestScenario:
                 )
             )
 
-            radius = (
-                diameter
-                / 2.0
-            )
+            crown_diameter = float(rng.uniform(*config.tree_crown_diameter_range))
+            tree_model = TreeModel(height, diameter, crown_diameter, detailed=config.detailed_visuals)
+            radius = max(diameter, crown_diameter) / 2.0
 
             if not (
                 radius
@@ -673,6 +675,7 @@ class ForestScenario:
 
             tree = Obstacle(
                 kind="tree",
+                model=tree_model,
 
                 geometry="cylinder",
 
@@ -701,6 +704,9 @@ class ForestScenario:
                     1.0,
                 ),
             )
+
+            if blocks_road(tree, config, margin=config.min_clearance + config.power_pole_road_offset):
+                continue
 
             if _near_start_or_goal(
                 tree,

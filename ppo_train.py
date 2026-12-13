@@ -15,7 +15,7 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from envs import Base3DEnv
-from world import ArenaConfig
+from world import ArenaConfig, WeatherConfig
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -137,6 +137,18 @@ def build_world_config(config: dict) -> ArenaConfig:
         enable_dynamic_objects=bool(world_cfg.get("enable_dynamic_objects", True)),
         num_cars=int(world_cfg.get("num_cars", 0)),
         num_pedestrians=int(world_cfg.get("num_pedestrians", 0)),
+        num_birds=int(world_cfg.get("num_birds", 0)),
+        bird_height=float(world_cfg.get("bird_height", 4.)),
+        bird_speed=float(world_cfg.get("bird_speed", 1.5)),
+        bird_diameter=float(world_cfg.get("bird_diameter", .20)),
+        bird_lane_spacing=float(world_cfg.get("bird_lane_spacing", 1.)),
+        dynamic_clearance=float(world_cfg.get("dynamic_clearance", .25)),
+        enable_power_lines=bool(world_cfg.get("enable_power_lines", False)),
+        num_power_lines=int(world_cfg.get("num_power_lines", 2)),
+        power_line_spacing=float(world_cfg.get("power_line_spacing", 5.)),
+        power_pole_road_offset=float(world_cfg.get("power_pole_road_offset", .35)),
+        weather=WeatherConfig(**world_cfg.get("weather", {})),
+        detailed_visuals=bool(world_cfg.get("detailed_visuals", True)),
     )
 
 
@@ -157,7 +169,11 @@ def make_env(config: dict, gui: bool = False):
             regenerate_world_on_reset=bool(
                 env_cfg.get("regenerate_world_on_reset", False)
             ),
+            metrics_dir=env_cfg.get("metrics_dir", "results/training"),
+            save_trajectory=bool(env_cfg.get("save_trajectory", False)),
         )
+        env.metrics.algorithm = "PPO"
+        env.metrics.algorithm_type = "policy"
 
         log_dir = Path(training_cfg["log_dir"])
         log_dir.mkdir(parents=True, exist_ok=True)

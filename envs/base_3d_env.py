@@ -14,7 +14,9 @@ from gym_pybullet_drones.utils.enums import (
     Physics,
 )
 
+from simulation.metrics import MetricsRecorder
 from world.config import ArenaConfig
+from world.weather import rain_load
 from world.world import EnvironmentSnapshot, SimulationWorld
 
 
@@ -66,6 +68,8 @@ class Base3DEnv(BaseRLAviary):
         num_pedestrians: int = 0,
         world_config: Optional[ArenaConfig] = None,
         regenerate_world_on_reset: bool = False,
+        metrics_dir: str | None = "results",
+        save_trajectory: bool = True,
     ):
         """
         Создать RL-среду.
@@ -248,6 +252,17 @@ class Base3DEnv(BaseRLAviary):
         )
 
         self._world_reset_index = 0
+        if physics == Physics.DYN and (world_config.weather.enabled or world_config.weather.rain_intensity):
+            raise ValueError("Wind and rain require PyBullet physics, not Physics.DYN")
+        if not np.isfinite(episode_length) or episode_length <= 0:
+            raise ValueError("episode_length must be finite and positive")
+        self.metrics = MetricsRecorder(metrics_dir, save_trajectory)
+        self._physics_ticks = 0
+        self._rain_sum = np.zeros(3)
+        self._sampled_ticks = 0
+        self._collision_in_step = False
+        self._episode_done = False
+        self._closed = False
 
         #
         # Параметры эпизода.
@@ -460,52 +475,88 @@ class Base3DEnv(BaseRLAviary):
 
         return self.world.snapshot()
 
-    def step(
-        self,
-        action,
-    ):
-        """
-        Выполнить один управляющий шаг.
+    def _start_metrics(self):
+        self.metrics.start(self.world_config, self._getDroneStateVector(0)[:3], self.target,
+                           {"physics": self.PHYSICS.value, "pyb_freq": self.PYB_FREQ,
+                            "ctrl_freq": self.CTRL_FREQ, "episode_length_s": self.EPISODE_LEN_SEC,
+                            "drone_model": self.DRONE_MODEL.value})
 
-        Перед физическим шагом дрона обновляем
-        кинематические динамические препятствия.
-        """
+    def _observe_physics(self):
+        if self.world is None or self._sampled_ticks == self._physics_ticks:
+            return
+        t = self._physics_ticks / self.PYB_FREQ
+        self.world.update(t)
+        position, _ = p.getBasePositionAndOrientation(int(self.DRONE_IDS[0]), physicsClientId=self.CLIENT)
+        clearance = self.world.distance_to_nearest_obstacle(position) - self.drone_collision_radius
+        contacts = p.getContactPoints(bodyA=int(self.DRONE_IDS[0]), physicsClientId=self.CLIENT)
+        self._collision_in_step |= clearance <= 0 or bool(contacts)
+        self.metrics.sample(position, t, clearance)
+        self._sampled_ticks = self._physics_ticks
 
+    def _physics(self, rpm, nth_drone):
+        # BaseAviary invokes this hook for EVERY physics substep. External forces
+        # are cleared by Bullet after a tick, so applying them once per action
+        # would incorrectly scale wind with the controller frequency.
+        self._observe_physics()
         if self.world is not None:
-            #
-            # step_counter хранится в PyBullet ticks.
-            #
-            simulation_time = (
-                self.step_counter
-                / float(self.PYB_FREQ)
-            )
+            t = self._physics_ticks / self.PYB_FREQ
+            body = int(self.DRONE_IDS[nth_drone])
+            position, _ = p.getBasePositionAndOrientation(body, physicsClientId=self.CLIENT)
+            velocity, _ = p.getBaseVelocity(body, physicsClientId=self.CLIENT)
+            force = self.world.wind.force(position, velocity, t)
+            p.applyExternalForce(body, -1, force.tolist(), position, p.WORLD_FRAME,
+                                 physicsClientId=self.CLIENT)
+            weather = self.world.config.weather
+            if weather.rain_intensity:
+                load = rain_load(weather, t)
+                point = (position[0] + load.offset_x_m, position[1] + load.offset_y_m, position[2])
+                p.applyExternalForce(body, -1, (0., 0., load.force_z_n), point, p.WORLD_FRAME,
+                                     physicsClientId=self.CLIENT)
+                self._rain_sum += (load.force_z_n, *load.torque_xy_nm)
+        super()._physics(rpm, nth_drone)
+        self._physics_ticks += 1
 
-            self.world.update(
-                simulation_time
-            )
+    def _dynamics(self, rpm, nth_drone):
+        self._observe_physics()
+        super()._dynamics(rpm, nth_drone)
+        self._physics_ticks += 1
 
-        #
-        # BaseRLAviary:
-        #
-        # action -> RPM -> physics
-        # -> observation/reward/termination/info
-        #
-        obs, reward, terminated, truncated, info = (
-            super().step(
-                action
-            )
-        )
+    def step(self, action):
+        if self._episode_done:
+            raise RuntimeError("Episode finished; call reset() before step()")
+        if not self.metrics.active:
+            self._start_metrics()
+        self._rain_sum.fill(0.)
+        self._collision_in_step = False
+        try:
+            obs, reward, terminated, truncated, info = super().step(action)
+        except Exception:
+            self.metrics.finish("error")
+            self._episode_done = True
+            raise
+        self.metrics.control_step(reward)
+        reason = self._termination_reason()
+        if reason:
+            self._episode_done = True
+            counter = {"goal_reached": "target_reached_count", "collision": "collision_count",
+                       "out_of_bounds": "out_of_bounds_count", "timeout": "timeout_count",
+                       "tilted": "tilted_count"}[reason]
+            setattr(self, counter, getattr(self, counter) + 1)
+            self.metrics.finish(reason)
+        info = self._computeInfo()
+        if self._episode_done:
+            info["episode_metrics"] = self.metrics.last_result
+        return obs, reward, terminated, truncated, info
 
-        if self.GUI:
-            self._setup_camera()
-
-        return (
-            obs,
-            reward,
-            terminated,
-            truncated,
-            info,
-        )
+    def close(self):
+        if self._closed:
+            return
+        try:
+            if self.metrics.active and (self.metrics.physics_steps or self.metrics.planning_calls):
+                self.metrics.finish("interrupted")
+        finally:
+            self._closed = True
+            super().close()
 
     def reset(
         self,
@@ -522,6 +573,12 @@ class Base3DEnv(BaseRLAviary):
         SimulationWorld.
         """
 
+        if self.metrics.active and (self.metrics.physics_steps or self.metrics.planning_calls):
+            self.metrics.finish("reset")
+        self._physics_ticks = self._sampled_ticks = 0
+        self._rain_sum.fill(0.)
+        self._collision_in_step = False
+        self._episode_done = False
         self.episode_count += 1
 
         #
@@ -547,6 +604,8 @@ class Base3DEnv(BaseRLAviary):
 
         world_seed = None
 
+        if seed is not None:
+            regenerate = True
         if regenerate:
             #
             # Если Gymnasium передал seed явно,
@@ -590,6 +649,7 @@ class Base3DEnv(BaseRLAviary):
         #
         obs = self._computeObs()
 
+        self._start_metrics()
         info = self._computeInfo()
 
         return (
@@ -618,6 +678,8 @@ class Base3DEnv(BaseRLAviary):
         angular_velocity = state[
             13:16
         ]
+
+        self._observe_physics()
 
         current_distance = float(
             np.linalg.norm(
@@ -708,86 +770,27 @@ class Base3DEnv(BaseRLAviary):
             reward
         )
 
-    def _computeTerminated(
-        self,
-    ) -> bool:
-        """
-        Настоящее завершение задачи:
+    def _termination_reason(self):
+        state = self._getDroneStateVector(0)
+        position = state[:3]
+        # A collision or unsafe terminal state takes precedence over the goal.
+        if self._collision_in_step or self._has_collision(position):
+            return "collision"
+        if self._out_of_bounds(position):
+            return "out_of_bounds"
+        if self._too_tilted(state):
+            return "tilted"
+        if self._target_reached(position):
+            return "goal_reached"
+        if self._physics_ticks / self.PYB_FREQ >= self.EPISODE_LEN_SEC:
+            return "timeout"
+        return None
 
-        - достигнута цель;
-        - столкновение.
-        """
+    def _computeTerminated(self):
+        return self._termination_reason() in {"goal_reached", "collision"}
 
-        state = (
-            self._getDroneStateVector(
-                0
-            )
-        )
-
-        drone_pos = state[
-            0:3
-        ]
-
-        if self._target_reached(
-            drone_pos
-        ):
-            self.target_reached_count += 1
-            return True
-
-        if self._has_collision(
-            drone_pos
-        ):
-            self.collision_count += 1
-            return True
-
-        return False
-
-    def _computeTruncated(
-        self,
-    ) -> bool:
-        """
-        Принудительное завершение эпизода:
-
-        - выход за границы;
-        - timeout;
-        - слишком большой наклон.
-        """
-
-        state = (
-            self._getDroneStateVector(
-                0
-            )
-        )
-
-        drone_pos = state[
-            0:3
-        ]
-
-        if self._out_of_bounds(
-            drone_pos
-        ):
-            self.out_of_bounds_count += 1
-            return True
-
-        simulation_time = (
-            self.step_counter
-            / float(self.PYB_FREQ)
-        )
-
-        if (
-            simulation_time
-            >= self.EPISODE_LEN_SEC
-        ):
-            self.timeout_count += 1
-            return True
-
-        if self._too_tilted(
-            state
-        ):
-            self.tilted_count += 1
-            return True
-
-        return False
+    def _computeTruncated(self):
+        return self._termination_reason() in {"out_of_bounds", "tilted", "timeout"}
 
     def _computeInfo(
         self,
@@ -796,7 +799,15 @@ class Base3DEnv(BaseRLAviary):
         Дополнительная информация среды.
         """
 
+        rain_mean = self._rain_sum / self.PYB_STEPS_PER_CTRL
         return {
+            "termination_reason": self._termination_reason() if self.world is not None else None,
+            "rain_intensity": self.world_config.weather.rain_intensity,
+            "rain_force_z_n": float(rain_mean[0]),
+            "rain_torque_xy_nm": rain_mean[1:].tolist(),
+            "simulation_time": self._physics_ticks / self.PYB_FREQ,
+            "wind_velocity": self.world.wind.velocity(self._getDroneStateVector(0)[:3], self._physics_ticks / self.PYB_FREQ).tolist() if self.world is not None else [0., 0., 0.],
+            "metrics_directory": str(self.metrics.output_dir) if self.metrics.output_dir else None,
             "target_position": (
                 self.target.tolist()
             ),
@@ -841,14 +852,17 @@ class Base3DEnv(BaseRLAviary):
         Общая статистика всех эпизодов.
         """
 
+        completed = (self.target_reached_count + self.collision_count + self.out_of_bounds_count
+                     + self.timeout_count + self.tilted_count)
         return {
             **self._computeInfo(),
+            "completed_episodes": completed,
 
             "success_rate": (
                 self.target_reached_count
                 / max(
                     1,
-                    self.episode_count,
+                    completed,
                 )
             ),
         }
