@@ -1,537 +1,1076 @@
-import pybullet as p
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Optional, Sequence
+
 import numpy as np
-from gymnasium.spaces.box import Box
+import pybullet as p
+
 from gym_pybullet_drones.envs.BaseRLAviary import BaseRLAviary
-from gym_pybullet_drones.envs.BaseAviary import DroneModel, Physics
-from gym_pybullet_drones.utils.enums import ObservationType, ActionType
-from typing import List, Dict, Union, Optional
-import traceback
-import time
-import os
-from utils.static_arena import StaticArena
-from utils.dynamic_branches import DynamicBranch
+from gym_pybullet_drones.utils.enums import (
+    ActionType,
+    DroneModel,
+    ObservationType,
+    Physics,
+)
+
+from simulation.metrics import MetricsRecorder
+from world.config import ArenaConfig
+from world.weather import rain_load
+from world.world import EnvironmentSnapshot, SimulationWorld
+
 
 class Base3DEnv(BaseRLAviary):
-  """
-  Custom 3D environment for UAV path planning with obstacles.
-  Extends the BaseRLAviary from gym-pybullet-drones.
-  """
-  def __init__(self,
-               drone_model: DroneModel = DroneModel.CF2X,
-               initial_xyzs=None,
-               physics: Physics = Physics.PYB,
-               freq: int = 240,
-               gui: bool = False,
-               target: list = None,
-               arena_size: float = 11.0,
-               num_branches: int = 5,
-               episode_length: float = 13.0,):
-    
-    # Initialize starting position - keep the default position
+    """
+    Gymnasium/RL-адаптер над SimulationWorld.
 
-    initial_xyzs = np.array([[1.5, 1.5, 3]])
-    
-    # Store initial position for resets
-    self.initial_xyzs = initial_xyzs.copy()
-    
-    # Initialize attributes that will be used in _setup_environment
-    # IMPORTANT: These must be initialized before calling super().__init__
-    self.obstacle_ids = []
-    self.wall_ids = []
-    self.target_id = None
-    self.static_arena = None
-    self.drone_marker_id = None
-    self.obstacle_data = []
-    
-    # Environment parameters
-    # Set target at the end of the corridor
-    self.EPISODE_LEN_SEC = episode_length  # Set episode length
-    self.gui = gui
-    
-    # Statistics
-    self.target_reached_count = 0
-    self.collision_count = 0
-    self.episode_count = 0
-    self.out_of_bounds_count = 0
-    self.timeout_count = 0
-    self.tilted_count = 0
-    self.first_obstacle_count = 0
-    self.second_obstacle_count = 0
-    
-    # Video recording attributes
-    self.recording = False
-    self.video_id = None
-    self.video_directory = "videos"
-    self.video_path = None
-    
-    # Boundary awareness - track how close to boundaries the drone is
-    self.boundary_margin = 0.3  # Distance from boundary to start penalizing
-    self.arena_lenght = 11
-    self.arena_width = 3
-    self.arena_height = 6.3
-    self.dangerous_height = 0.5
-    self.target = np.array(target if target is not None else [9, 1.5, 4.5], dtype=np.float32)
-    
-    # Store parameters for reset
-    self._init_params = {
-        'drone_model': drone_model,
-        'initial_xyzs': initial_xyzs.copy(),
-        'physics': physics,
-        'freq': freq,
-        'gui': gui,
-        'target': target.copy() if target is not None else None,
-        'episode_length': episode_length
-    }
-    
-    # Call BaseRLAviary constructor
-    super().__init__(
-        drone_model=drone_model,
-        initial_xyzs=initial_xyzs,
-        physics=physics,
-        pyb_freq=freq,
-        ctrl_freq= 30,
-        gui=gui,
-        record=False,
-        obs=ObservationType.KIN,
-        act=ActionType.RPM
-    )
-    
-    # Define action and observation spaces
-    self.action_space = self._actionSpace()
-    
-    # Observation space includes drone state and target position
-    # Create a temporary observation to determine the actual shape
-    self.observation_space = self._observationSpace()
-    self.TARGET_POS = target
-    self.racing_setup = { 0: [[3, 0, 0.5],[3, 2, 6.3]],
-                            1: [[6, 1, 0.5], [6, 3, 6.3]],
-                            2: [[9, 0, 0.5], [9, 2, 6.3]]
-                            }
+    Ответственность модулей:
 
-    self.passing_flag = [False, False, False]
-    self.prev_pos = self._getDroneStateVector(0)[:3] 
-    # Setup environment after initialization
-    self._setup_environment()
-    print(f"GUI enabled: {self.gui}")
-    print("Using static arena with rectangular obstacles")
+    SimulationWorld:
+        - генерация сцены;
+        - статические препятствия;
+        - динамические препятствия;
+        - обновление динамических объектов;
+        - EnvironmentSnapshot;
+        - collision queries.
 
-  def _addObstacles(self):
-    """Override the parent class method to use our custom setup"""
-    # This method is called by the parent class during initialization
-    # We'll handle obstacle creation in our _setup_environment method
-    pass
+    BaseRLAviary:
+        - физика БПЛА;
+        - observation space;
+        - action space;
+        - обработка RPM-команд.
 
-  def _setup_environment(self):
-    """Creates obstacles and target in the simulation"""        
-    
-    # Create target (visual marker)
-    # target_shape = p.createVisualShape(
-    #     p.GEOM_SPHERE,
-    #     radius=0.3,
-    #     rgbaColor=[1, 0, 0, 1]
-    # )
-    # self.target_id = p.createMultiBody(
-    #     baseVisualShapeIndex=target_shape,
-    #     basePosition=self.target
-    # )
-    
-    # Only create arena objects if rendering is enabled
-        # Create static arena with walls and rectangular obstacles
-    self.static_arena = StaticArena(
-                arena_size=self.arena_lenght,
-                include_dynamic_branches=True,
-                num_branches=5,
-                num_obstacles=3
+    Base3DEnv:
+        - связывает SimulationWorld и BaseRLAviary;
+        - reward;
+        - terminated;
+        - truncated;
+        - статистика эпизодов.
+    """
+
+    def __init__(
+        self,
+        drone_model: DroneModel = DroneModel.CF2X,
+        initial_xyzs: Optional[np.ndarray] = None,
+        physics: Physics = Physics.PYB,
+        pyb_freq: int = 240,
+        ctrl_freq: int = 30,
+        gui: bool = False,
+        record: bool = False,
+        target: Optional[Sequence[float]] = None,
+        arena_size: Optional[Sequence[float]] = None,
+        scenario: str = "city",
+        density: float = 0.12,
+        seed: int = 42,
+        episode_length: float = 13.0,
+        enable_dynamic_objects: bool = True,
+        num_cars: int = 0,
+        num_pedestrians: int = 0,
+        world_config: Optional[ArenaConfig] = None,
+        regenerate_world_on_reset: bool = False,
+        metrics_dir: str | None = "results",
+        save_trajectory: bool = True,
+    ):
+        """
+        Создать RL-среду.
+
+        Можно настроить мир двумя способами:
+
+        1. Через отдельные параметры:
+            arena_size
+            scenario
+            density
+            seed
+            target
+            ...
+
+        2. Передать готовый ArenaConfig через world_config.
+
+        Если передан world_config, он является основной
+        конфигурацией мира.
+        """
+
+        if world_config is None:
+            if initial_xyzs is None:
+                initial_xyzs = np.asarray(
+                    [
+                        [
+                            1.5,
+                            1.5,
+                            3.0,
+                        ]
+                    ],
+                    dtype=float,
+                )
+            else:
+                initial_xyzs = np.asarray(
+                    initial_xyzs,
+                    dtype=float,
+                ).reshape(1, 3)
+
+            if target is None:
+                target_point = (
+                    9.0,
+                    1.5,
+                    4.5,
+                )
+            else:
+                target_point = tuple(
+                    float(value)
+                    for value in target
+                )
+
+            if arena_size is None:
+                size = (
+                    11.0,
+                    3.0,
+                    6.3,
+                )
+
+            elif isinstance(
+                arena_size,
+                (int, float),
+            ):
+                # Совместимость со старым API:
+                # arena_size=11
+                size = (
+                    float(arena_size),
+                    3.0,
+                    6.3,
+                )
+
+            else:
+                if len(arena_size) != 3:
+                    raise ValueError(
+                        "arena_size должен быть числом "
+                        "или последовательностью [x, y, z]."
+                    )
+
+                size = tuple(
+                    float(value)
+                    for value in arena_size
+                )
+
+            world_config = ArenaConfig(
+                size=size,
+                scenario=scenario,
+                density=float(density),
+                seed=int(seed),
+                start=tuple(
+                    float(value)
+                    for value in initial_xyzs[0]
+                ),
+                goal=target_point,
+                enable_dynamic_objects=bool(
+                    enable_dynamic_objects
+                ),
+                num_cars=int(num_cars),
+                num_pedestrians=int(
+                    num_pedestrians
+                ),
             )
-    created_ids = self.static_arena.create_in_pybullet()
-    self.obstacle_ids.extend(created_ids)
-        
-        # Update obstacle data for collision detection
-    self.obstacle_data = self.static_arena.get_obstacle_positions()
-        
-        # Add a visual marker for the drone
-    self._setup_drone_marker()
-        
 
-  def _remove_objects(self):
-    """Remove all objects from the simulation safely"""
-        
-    if not hasattr(p, 'getNumBodies'):
-        print("PyBullet not initialized, skipping object removal")
-        return
-        
-    # Get all existing bodies in the simulation
-    try:
-        existing_bodies = set()
-        for i in range(p.getNumBodies()):
-            existing_bodies.add(p.getBodyUniqueId(i))
-    except Exception as e:
-        print(f"Error getting bodies: {e}")
-        return
-    
-    # Remove target if it exists
-    if self.target_id is not None and self.target_id in existing_bodies:
-        try:
-            p.removeBody(self.target_id)
-        except Exception as e:
-            print(f"Error removing target: {e}")
-        self.target_id = None
-    
-    # Remove drone marker if it exists
-    if hasattr(self, 'drone_marker_id') and self.drone_marker_id is not None and self.drone_marker_id in existing_bodies:
-        try:
-            p.removeBody(self.drone_marker_id)
-        except Exception as e:
-            print(f"Error removing drone marker: {e}")
-        self.drone_marker_id = None
-    
-    # Remove obstacles only if they exist
-    for obj_id in self.obstacle_ids:
-        if obj_id in existing_bodies:
-            try:
-                p.removeBody(obj_id)
-            except Exception as e:
-                print(f"Error removing obstacle {obj_id}: {e}")
-    
-    # Clear obstacle IDs list
-    self.obstacle_ids = []
-    
-    # Mark environment as not set up
-
-  def _computeObs(self):
-    """Compute the observation vector"""
-    try:
-        # Get observation from parent class
-        obs = super()._computeObs()
-          
-        return obs
-          
-    except Exception as e:
-        print(f"Error computing observation: {e}")
-        print(traceback.format_exc())
-        return np.zeros(self.observation_space.shape[0], dtype=np.float32)
-        
-
-  
-
-  def _check_box_collision(self, drone_pos, box_pos, box_dims):
-    """
-    Check if drone collides with a box obstacle
-    
-    Args:
-        drone_pos: [x, y, z] drone position
-        box_pos: [x, y, z] box center position
-        box_dims: [length, width, height] box dimensions
-        
-    Returns:
-        True if collision detected, False otherwise
-    """
-    # Calculate half dimensions
-    half_length, half_width, half_height = box_dims[0]/2, box_dims[1]/2, box_dims[2]/2
-    
-    # Calculate closest point on box to drone
-    closest_x = max(box_pos[0] - half_length, min(drone_pos[0], box_pos[0] + half_length))
-    closest_y = max(box_pos[1] - half_width, min(drone_pos[1], box_pos[1] + half_width))
-    closest_z = max(box_pos[2] - half_height, min(drone_pos[2], box_pos[2] + half_height))
-    
-    # Calculate distance between closest point and drone
-    distance = np.linalg.norm(np.array([closest_x, closest_y, closest_z]) - drone_pos)
-    
-    # Drone radius (approximate)
-    drone_radius = 0.1
-    
-    # Check collision
-    return distance < drone_radius
-
-  def _computeTerminated(self):
-    """Determine if episode is terminated (success or collision)"""
-    try:
-        state = self._getDroneStateVector(0)
-        drone_pos = np.array([state[0], state[1], state[2]])
-
-        # Check if target reached
-        if (drone_pos[0]>self.target[0]) and (0<drone_pos[1]<self.arena_width) and (self.dangerous_height<drone_pos[2]<self.arena_height):
-            self.target_reached_count += 1
-            print("Target reached!")
-            return True
-
-        # Check for collisions with obstacles
-        collision = False
-        
-        # Check static obstacles based on their type
-        for obs in self.obstacle_data:
-            if obs["type"] == "box":
-                # Box obstacle
-                if self._check_box_collision(drone_pos, obs["position"], obs["dimensions"]):
-                    collision = True
-                    break
-
-        # Check if collision occurred
-        if collision:
-            self.collision_count += 1
-            print("Collision detected!")
-            print(f"Drone position: {drone_pos}")
-            return True
-            
-        return False
-    except Exception as e:
-        print(f"Error in _computeTerminated: {e}")
-        return False
-
-  def _computeTruncated(self):
-    """Determine if episode is truncated (out of bounds or timeout)"""
-    try:
-        state = self._getDroneStateVector(0)
-        drone_pos = np.array([state[0], state[1], state[2]])
-
-        # Check if out of bounds
-        if (drone_pos[0] < 0 or drone_pos[0] > self.arena_lenght or
-            drone_pos[1] < 0 or drone_pos[1] > self.arena_width or
-            drone_pos[2] < self.dangerous_height or drone_pos[2] > self.arena_height):
-            self.out_of_bounds_count += 1
-            print(f"Out of bounds! Position: {drone_pos}")
-            return True
-        
-        # Check if max time exceeded
-        if self.step_counter / self.PYB_FREQ > self.EPISODE_LEN_SEC:
-            self.timeout_count += 1
-            print("Timeout!")
-            return True
-        if (abs(state[7]) > 0.6  or abs(state[8]) > 0.6  # Truncate when the drone is too tilted
-        ):
-            self.tilted_count += 1
-            print("Tilted")
-            return True
-        
-        return False
-    except Exception as e:
-        print(f"Error in _computeTruncated: {e}")
-        return False
-
-  def _computeReward(self):
-    """Calculate reward based on distance to target and obstacles"""
-    try:
-        state = self._getDroneStateVector(0)
-        drone_pos = np.array([state[0], state[1], state[2]]) 
-        reward = 0
-        ang_vel=state[13:16]
-        linear_velocity = state[10:13]
-        prev_pos = getattr(self, 'prev_drone_pos', drone_pos)
-        self.prev_drone_pos = drone_pos.copy()
-        cur_dist = np.linalg.norm(np.array(self.TARGET_POS) - drone_pos)
-        prev_dist = np.linalg.norm(np.array(self.TARGET_POS) - prev_pos)
-        on_way_reward = 4.5*(prev_dist - cur_dist) - 0.001 * np.linalg.norm(ang_vel)
-        for obs in self.obstacle_data: 
-            # Calculate distance to box surface (approximate
-            closest_x = max(obs["position"][0] - obs["dimensions"][0]/2, 
-                                min(drone_pos[0], obs["position"][0] + obs["dimensions"][0]/2))
-            closest_y = max(obs["position"][1] - obs["dimensions"][1]/2, 
-                                        min(drone_pos[1], obs["position"][1] + obs["dimensions"][1]/2))
-            closest_z = max(obs["position"][2] - obs["dimensions"][2]/2, 
-                                        min(drone_pos[2], obs["position"][2] + obs["dimensions"][2]/2))
-                            
-            closest_point = np.array([closest_x, closest_y, closest_z])
-            dist_to_surface = np.linalg.norm(drone_pos - closest_point)
-                            
-                            # Penalty for getting too close
-            if dist_to_surface < 0.4:
-                on_way_reward -= 0.001*(0.4 - dist_to_surface)
-        # # Time penalty to encourage efficiency
-        passing = False
-        for i, key in enumerate(self.racing_setup.keys()):
-            if self.passing_flag[i]:
-                continue
-            if ((self.racing_setup[key][0][0] < drone_pos[0]) and 
-                (self.racing_setup[key][0][1] < drone_pos[1] < self.racing_setup[key][1][1]) and
-                (self.dangerous_height < drone_pos[2] < self.arena_height)):
-                passing = True
-                if i == 0: self.first_obstacle_count += 1
-                if i == 1: self.second_obstacle_count += 1
-                self.passing_flag[i] = True
-                break
-        collide = False
-        for obs in self.obstacle_data:            
-                if obs["type"] == "box":
-                # Box obstacle
-                    if self._check_box_collision(drone_pos, obs["position"], obs["dimensions"]):
-                        collide = True
-        if passing:
-            print("passing")
-            print(drone_pos)
-            print(self.passing_flag)
-            reward = 20
-        elif collide:
-            reward = -10
-        # Out of bounds penalty
-        if (drone_pos[0] < 0 or drone_pos[0] > self.arena_lenght or
-            drone_pos[1] < 0 or drone_pos[1] > self.arena_width or
-            drone_pos[2] < self.dangerous_height or drone_pos[2] > self.arena_height):
-            reward = -10
-        if (abs(state[7]) > .6 or abs(state[8]) > .6 # Truncate when the drone is too tilted
-        ):
-            reward = -10
         else:
-            reward = on_way_reward
+            world_config.validate()
 
-        return float(reward)  # Ensure reward is a float
-    except Exception as e:
-        print(f"Error in _computeReward: {e}")
-        return 0.0
+            #
+            # Если world_config передан,
+            # его start используется как положение дрона
+            # по умолчанию.
+            #
+            if initial_xyzs is None:
+                initial_xyzs = np.asarray(
+                    [
+                        world_config.start
+                    ],
+                    dtype=float,
+                )
 
-  def step(self, action):
-    """Execute one step in the environment"""
-    try:
-        # Update dynamic branches if using static arena
-        if hasattr(self, 'static_arena') and self.static_arena and hasattr(self.static_arena, 'update_dynamic_objects'):
-            self.static_arena.update_dynamic_objects()
-    
-        # Execute step in parent class
-        obs, reward, terminated, truncated, info = super().step(action)
-    
-        # Update step counter
-        self.step_counter += 1
+            else:
+                initial_xyzs = np.asarray(
+                    initial_xyzs,
+                    dtype=float,
+                ).reshape(1, 3)
 
-        # Update drone marker position if GUI is enabled
-        if self.gui and hasattr(self, 'drone_marker_id') and self.drone_marker_id is not None:
-            drone_pos = self._getDroneStateVector(0)[:3]
-            p.resetBasePositionAndOrientation(
-                self.drone_marker_id,
-                drone_pos,
-                [0, 0, 0, 1]
+                #
+                # Явно переданное initial_xyzs
+                # имеет приоритет над start в config.
+                #
+                world_config = replace(
+                    world_config,
+                    start=tuple(
+                        float(value)
+                        for value
+                        in initial_xyzs[0]
+                    ),
+                )
+
+            #
+            # Явно переданный target также
+            # имеет приоритет.
+            #
+            if target is not None:
+                world_config = replace(
+                    world_config,
+                    goal=tuple(
+                        float(value)
+                        for value in target
+                    ),
+                )
+
+        world_config.validate()
+
+        #
+        # Основная конфигурация мира.
+        #
+        self.world_config = world_config
+
+        #
+        # Сохраняем исходный seed отдельно,
+        # чтобы при регенерации получать:
+        #
+        # base_seed + 1
+        # base_seed + 2
+        # base_seed + 3
+        #
+        # а не случайно накапливать его.
+        #
+        self._base_world_seed = int(
+            world_config.seed
+        )
+
+        #
+        # SimulationWorld появится после
+        # инициализации BaseRLAviary.
+        #
+        self.world: Optional[
+            SimulationWorld
+        ] = None
+
+        self.regenerate_world_on_reset = bool(
+            regenerate_world_on_reset
+        )
+
+        self._world_reset_index = 0
+        if physics == Physics.DYN and (world_config.weather.enabled or world_config.weather.rain_intensity):
+            raise ValueError("Wind and rain require PyBullet physics, not Physics.DYN")
+        if not np.isfinite(episode_length) or episode_length <= 0:
+            raise ValueError("episode_length must be finite and positive")
+        self.metrics = MetricsRecorder(metrics_dir, save_trajectory)
+        self._physics_ticks = 0
+        self._rain_sum = np.zeros(3)
+        self._sampled_ticks = 0
+        self._collision_in_step = False
+        self._episode_done = False
+        self._closed = False
+
+        #
+        # Параметры эпизода.
+        #
+        self.EPISODE_LEN_SEC = float(
+            episode_length
+        )
+
+        self.target = np.asarray(
+            world_config.goal,
+            dtype=np.float32,
+        )
+
+        #
+        # Оставляем старое имя для совместимости
+        # с существующим кодом.
+        #
+        self.TARGET_POS = (
+            self.target.copy()
+        )
+
+        #
+        # Размеры арены.
+        #
+        self.arena_length = float(
+            world_config.size[0]
+        )
+
+        self.arena_width = float(
+            world_config.size[1]
+        )
+
+        self.arena_height = float(
+            world_config.size[2]
+        )
+
+        self.dangerous_height = 0.10
+
+        self.boundary_margin = 0.30
+
+        #
+        # Пока дрон для collision-query
+        # аппроксимируется сферой.
+        #
+        self.drone_collision_radius = 0.10
+
+        #
+        # GUI target marker.
+        #
+        self.target_id = None
+
+        #
+        # Нужен для reward за прогресс.
+        #
+        self.prev_drone_pos = (
+            initial_xyzs[0].copy()
+        )
+
+        #
+        # Общая статистика.
+        #
+        self.target_reached_count = 0
+        self.collision_count = 0
+        self.episode_count = 0
+        self.out_of_bounds_count = 0
+        self.timeout_count = 0
+        self.tilted_count = 0
+
+        #
+        # BaseRLAviary отвечает за физику дрона.
+        #
+        # Observation/action space оставляем теми же,
+        # что были в исходной PPO-среде:
+        #
+        # ObservationType.KIN
+        # ActionType.RPM
+        #
+        super().__init__(
+            drone_model=drone_model,
+            num_drones=1,
+            initial_xyzs=initial_xyzs,
+            physics=physics,
+            pyb_freq=pyb_freq,
+            ctrl_freq=ctrl_freq,
+            gui=gui,
+            record=record,
+            obs=ObservationType.KIN,
+            act=ActionType.RPM,
+        )
+
+        #
+        # BaseRLAviary уже создал:
+        #
+        # plane
+        # drone
+        #
+        # Теперь добавляем наш SimulationWorld.
+        #
+        self._setup_world(
+            regenerate=True,
+            pybullet_was_reset=False,
+        )
+
+        self.prev_drone_pos = (
+            self._getDroneStateVector(
+                0
+            )[:3].copy()
+        )
+
+        if self.GUI:
+            self._setup_target_marker()
+            self._setup_camera()
+
+    def _addObstacles(
+        self,
+    ) -> None:
+        """
+        Hook BaseRLAviary.
+
+        BaseRLAviary вызывает этот метод во время
+        собственной инициализации/reset.
+
+        Здесь намеренно ничего не создаём.
+
+        Все препятствия принадлежат SimulationWorld
+        и создаются через _setup_world().
+        """
+
+        pass
+
+    def _setup_world(
+        self,
+        regenerate: bool = False,
+        pybullet_was_reset: bool = False,
+        seed: Optional[int] = None,
+    ) -> None:
+        """
+        Создать или восстановить SimulationWorld.
+
+        regenerate:
+            заново сгенерировать расположение объектов.
+
+        pybullet_was_reset:
+            True после BaseRLAviary.reset(), потому что
+            родитель уже вызвал resetSimulation().
+
+        seed:
+            новый seed для генерации мира.
+        """
+
+        if seed is not None:
+            self.world_config = replace(
+                self.world_config,
+                seed=int(seed),
             )
-        
-            # Optionally update camera to follow drone
-            p.resetDebugVisualizerCamera(
-            cameraDistance=1.0,
-            cameraYaw=90,
-            cameraPitch=-30,
-            cameraTargetPosition=[11,1.5,7]
+
+        #
+        # Первый запуск.
+        #
+        if self.world is None:
+            self.world = SimulationWorld(
+                config=self.world_config,
+                client_id=self.CLIENT,
+            )
+
+            self.world.generate()
+
+            #
+            # BaseRLAviary уже создаёт plane.urdf.
+            #
+            self.world.spawn(
+                create_floor=False
+            )
+
+            return
+
+        #
+        # Если config изменился,
+        # передаём его существующему миру.
+        #
+        self.world.config = (
+            self.world_config
         )
-    
-        # Return observation, reward, done flag, and info
-        return obs, reward, terminated, truncated, info
-    
-    except Exception as e:
-        print(f"Error during environment step: {e}")
-        print(traceback.format_exc())
-        # Return default values in case of error
-        if hasattr(self, 'observation_space'):
-            return np.zeros(self.observation_space.shape, dtype=np.float32), 0.0, True, False, {}
-    
-  def reset(self, seed=None, options=None):
-    """Reset the environment with optimized performance"""
-    self.episode_count += 1
-    print(f"\n--- Episode {self.episode_count} ---")
-    # Standard reset: Use parent class reset and recreate environment
-    # Call parent reset
-    obs, info = super().reset(seed=seed, options=options)
-            
-    # Remove existing objects
-    self._remove_objects()
-            
-    # Recreate environment objects
-    self._setup_environment()
-            
-    self.step_counter = 0
 
-    self.passing_flag = [False, False, False]
-
-    print(f"\n Target Reached {self.target_reached_count}")
-    print(f"\n First Obstacle {self.first_obstacle_count}")
-    print(f"\n Second Obstacle {self.second_obstacle_count}")
-    print(f"\n Out of Bounds {self.out_of_bounds_count}")
-    print(f"\n TimeOut {self.timeout_count}")
-    print(f"\n Tilted {self.tilted_count}")
-    print(f"\n Collision {self.collision_count}")
-            
-    return obs, info
-
-  def _computeInfo(self):
-    """Return additional information"""
-    return {
-        "target_position": self.target.tolist(),
-        "target_reached_count": self.target_reached_count,
-        "collision_count": self.collision_count,
-        "out_of_bounds_count": self.out_of_bounds_count,
-        "timeout_count": self.timeout_count,
-        "episode_count": self.episode_count
-    }
-    
-  def get_stats(self):
-    """Get environment statistics"""
-    return {
-        "target_reached_count": self.target_reached_count,
-        "collision_count": self.collision_count,
-        "out_of_bounds_count": self.out_of_bounds_count,
-        "timeout_count": self.timeout_count,
-        "episode_count": self.episode_count,
-        "success_rate": self.target_reached_count / max(1, self.episode_count)
-    }
-
-  # Add this method to make the drone more visible
-  def _setup_drone_marker(self):
-    """Creates a visual marker to make the drone more visible"""
-    if self.gui:
-        self.drone_marker = p.createVisualShape(
-            p.GEOM_SPHERE,
-            radius=0.3,  # Larger visual radius
-            rgbaColor=[0, 1, 0, 0.7]  # Green semi-transparent
+        self.world.reset(
+            regenerate=regenerate,
+            create_floor=False,
+            pybullet_was_reset=(
+                pybullet_was_reset
+            ),
         )
-        self.drone_marker_id = p.createMultiBody(
-            baseMass=0,  # Zero mass so it doesn't affect physics
-            baseVisualShapeIndex=self.drone_marker,
-            basePosition=[0, 0, 0]  # Will be updated in step()
-        )
-        print(f"Created drone marker with ID: {self.drone_marker_id}")
 
-  # Video recording methods
-  def start_video_recording(self, video_path=None):
-    """Start recording video of the simulation"""
-    if not self.gui:
-        print("Warning: Cannot record video in headless mode. Set gui=True to enable recording.")
-        return False
-    
-    # Create videos directory if it doesn't exist
-    if not os.path.exists(self.video_directory):
-        os.makedirs(self.video_directory)
-    
-    # Generate video path if not provided
-    if video_path is None:
-        timestamp = time.strftime("%Y%m%d-%H%M%S")
-        video_path = os.path.join(self.video_directory, f"uav_episode_{timestamp}.mp4")
-    
-    # Store video path
-    self.video_path = video_path
-    
-    try:
-        # Set camera parameters for better recording
-        p.resetDebugVisualizerCamera(
-            cameraDistance=5.0,
-            cameraYaw=45,
-            cameraPitch=-30,
-            cameraTargetPosition=[self.arena_lenght/2, self.arena_width/2, 2.0]
-        )
-        
-        # Start video recording
-        self.video_id = p.startStateLogging(p.STATE_LOGGING_VIDEO_MP4, self.video_path)
-        self.recording = True
-        print(f"Started video recording to {self.video_path}")
-        return True
-    except Exception as e:
-        print(f"Error starting video recording: {e}")
-        return False
+    def get_environment_snapshot(
+        self,
+    ) -> EnvironmentSnapshot:
+        """
+        Получить нейтральное описание среды.
 
-  def stop_video_recording(self):
-    """Stop recording video"""
-    if hasattr(self, 'recording') and self.recording and hasattr(self, 'video_id') and self.video_id is not None:
+        Используется внешними алгоритмами:
+        A*
+        RRT
+        PRM
+        и другими adapter-модулями.
+        """
+
+        if self.world is None:
+            raise RuntimeError(
+                "SimulationWorld ещё не создан."
+            )
+
+        return self.world.snapshot()
+
+    def _start_metrics(self):
+        self.metrics.start(self.world_config, self._getDroneStateVector(0)[:3], self.target,
+                           {"physics": self.PHYSICS.value, "pyb_freq": self.PYB_FREQ,
+                            "ctrl_freq": self.CTRL_FREQ, "episode_length_s": self.EPISODE_LEN_SEC,
+                            "drone_model": self.DRONE_MODEL.value})
+
+    def _observe_physics(self):
+        if self.world is None or self._sampled_ticks == self._physics_ticks:
+            return
+        t = self._physics_ticks / self.PYB_FREQ
+        self.world.update(t)
+        position, _ = p.getBasePositionAndOrientation(int(self.DRONE_IDS[0]), physicsClientId=self.CLIENT)
+        clearance = self.world.distance_to_nearest_obstacle(position) - self.drone_collision_radius
+        contacts = p.getContactPoints(bodyA=int(self.DRONE_IDS[0]), physicsClientId=self.CLIENT)
+        self._collision_in_step |= clearance <= 0 or bool(contacts)
+        self.metrics.sample(position, t, clearance)
+        self._sampled_ticks = self._physics_ticks
+
+    def _physics(self, rpm, nth_drone):
+        # BaseAviary invokes this hook for EVERY physics substep. External forces
+        # are cleared by Bullet after a tick, so applying them once per action
+        # would incorrectly scale wind with the controller frequency.
+        self._observe_physics()
+        if self.world is not None:
+            t = self._physics_ticks / self.PYB_FREQ
+            body = int(self.DRONE_IDS[nth_drone])
+            position, _ = p.getBasePositionAndOrientation(body, physicsClientId=self.CLIENT)
+            velocity, _ = p.getBaseVelocity(body, physicsClientId=self.CLIENT)
+            force = self.world.wind.force(position, velocity, t)
+            p.applyExternalForce(body, -1, force.tolist(), position, p.WORLD_FRAME,
+                                 physicsClientId=self.CLIENT)
+            weather = self.world.config.weather
+            if weather.rain_intensity:
+                load = rain_load(weather, t)
+                point = (position[0] + load.offset_x_m, position[1] + load.offset_y_m, position[2])
+                p.applyExternalForce(body, -1, (0., 0., load.force_z_n), point, p.WORLD_FRAME,
+                                     physicsClientId=self.CLIENT)
+                self._rain_sum += (load.force_z_n, *load.torque_xy_nm)
+        super()._physics(rpm, nth_drone)
+        self._physics_ticks += 1
+
+    def _dynamics(self, rpm, nth_drone):
+        self._observe_physics()
+        super()._dynamics(rpm, nth_drone)
+        self._physics_ticks += 1
+
+    def step(self, action):
+        if self._episode_done:
+            raise RuntimeError("Episode finished; call reset() before step()")
+        if not self.metrics.active:
+            self._start_metrics()
+        self._rain_sum.fill(0.)
+        self._collision_in_step = False
         try:
-            p.stopStateLogging(self.video_id)
-            self.recording = False
-            self.video_id = None
-            print(f"Video recording saved to {self.video_path}")
-            return True
-        except Exception as e:
-            print(f"Error stopping video recording: {e}")
+            obs, reward, terminated, truncated, info = super().step(action)
+        except Exception:
+            self.metrics.finish("error")
+            self._episode_done = True
+            raise
+        self.metrics.control_step(reward)
+        reason = self._termination_reason()
+        if reason:
+            self._episode_done = True
+            counter = {"goal_reached": "target_reached_count", "collision": "collision_count",
+                       "out_of_bounds": "out_of_bounds_count", "timeout": "timeout_count",
+                       "tilted": "tilted_count"}[reason]
+            setattr(self, counter, getattr(self, counter) + 1)
+            self.metrics.finish(reason)
+        info = self._computeInfo()
+        if self._episode_done:
+            info["episode_metrics"] = self.metrics.last_result
+        return obs, reward, terminated, truncated, info
+
+    def close(self):
+        if self._closed:
+            return
+        try:
+            if self.metrics.active and (self.metrics.physics_steps or self.metrics.planning_calls):
+                self.metrics.finish("interrupted")
+        finally:
+            self._closed = True
+            super().close()
+
+    def reset(
+        self,
+        seed=None,
+        options=None,
+    ):
+        """
+        Начать новый эпизод.
+
+        Сначала BaseRLAviary полностью пересоздаёт
+        PyBullet simulation.
+
+        После этого заново создаём объекты
+        SimulationWorld.
+        """
+
+        if self.metrics.active and (self.metrics.physics_steps or self.metrics.planning_calls):
+            self.metrics.finish("reset")
+        self._physics_ticks = self._sampled_ticks = 0
+        self._rain_sum.fill(0.)
+        self._collision_in_step = False
+        self._episode_done = False
+        self.episode_count += 1
+
+        #
+        # BaseRLAviary.reset() вызывает
+        # PyBullet resetSimulation().
+        #
+        obs, info = super().reset(
+            seed=seed,
+            options=options,
+        )
+
+        #
+        # Старый target_id уже уничтожен
+        # resetSimulation().
+        #
+        self.target_id = None
+
+        self._world_reset_index += 1
+
+        regenerate = bool(
+            self.regenerate_world_on_reset
+        )
+
+        world_seed = None
+
+        if seed is not None:
+            regenerate = True
+        if regenerate:
+            #
+            # Если Gymnasium передал seed явно,
+            # используем его и для генератора мира.
+            #
+            if seed is not None:
+                world_seed = int(seed)
+
+            else:
+                world_seed = (
+                    self._base_world_seed
+                    + self._world_reset_index
+                )
+
+        #
+        # Важно:
+        #
+        # pybullet_was_reset=True говорит
+        # SimulationWorld не удалять старые body_id,
+        # потому что PyBullet уже уничтожил их.
+        #
+        self._setup_world(
+            regenerate=regenerate,
+            pybullet_was_reset=True,
+            seed=world_seed,
+        )
+
+        self.prev_drone_pos = (
+            self._getDroneStateVector(
+                0
+            )[:3].copy()
+        )
+
+        if self.GUI:
+            self._setup_target_marker()
+            self._setup_camera()
+
+        #
+        # Observation space не изменён,
+        # поэтому просто получаем свежий KIN observation.
+        #
+        obs = self._computeObs()
+
+        self._start_metrics()
+        info = self._computeInfo()
+
+        return (
+            obs,
+            info,
+        )
+
+    def _computeReward(
+        self,
+    ) -> float:
+        """
+        Reward сохраняем совместимым
+        с предыдущей версией среды.
+        """
+
+        state = (
+            self._getDroneStateVector(
+                0
+            )
+        )
+
+        drone_pos = state[
+            0:3
+        ]
+
+        angular_velocity = state[
+            13:16
+        ]
+
+        self._observe_physics()
+
+        current_distance = float(
+            np.linalg.norm(
+                self.target
+                - drone_pos
+            )
+        )
+
+        previous_distance = float(
+            np.linalg.norm(
+                self.target
+                - self.prev_drone_pos
+            )
+        )
+
+        #
+        # Награда за прогресс к цели.
+        #
+        reward = (
+            4.5
+            * (
+                previous_distance
+                - current_distance
+            )
+        )
+
+        #
+        # Небольшой штраф за угловую скорость.
+        #
+        reward -= (
+            0.001
+            * float(
+                np.linalg.norm(
+                    angular_velocity
+                )
+            )
+        )
+
+        #
+        # Штраф при приближении к препятствию.
+        #
+        min_obstacle_distance = (
+            self._minimum_obstacle_distance(
+                drone_pos
+            )
+        )
+
+        if (
+            min_obstacle_distance
+            < 0.40
+        ):
+            reward -= (
+                0.05
+                * (
+                    0.40
+                    - min_obstacle_distance
+                )
+            )
+
+        #
+        # Терминальные события.
+        #
+        if self._target_reached(
+            drone_pos
+        ):
+            reward += 20.0
+
+        elif self._has_collision(
+            drone_pos
+        ):
+            reward -= 10.0
+
+        elif (
+            self._out_of_bounds(
+                drone_pos
+            )
+            or self._too_tilted(
+                state
+            )
+        ):
+            reward -= 10.0
+
+        self.prev_drone_pos = (
+            drone_pos.copy()
+        )
+
+        return float(
+            reward
+        )
+
+    def _termination_reason(self):
+        state = self._getDroneStateVector(0)
+        position = state[:3]
+        # A collision or unsafe terminal state takes precedence over the goal.
+        if self._collision_in_step or self._has_collision(position):
+            return "collision"
+        if self._out_of_bounds(position):
+            return "out_of_bounds"
+        if self._too_tilted(state):
+            return "tilted"
+        if self._target_reached(position):
+            return "goal_reached"
+        if self._physics_ticks / self.PYB_FREQ >= self.EPISODE_LEN_SEC:
+            return "timeout"
+        return None
+
+    def _computeTerminated(self):
+        return self._termination_reason() in {"goal_reached", "collision"}
+
+    def _computeTruncated(self):
+        return self._termination_reason() in {"out_of_bounds", "tilted", "timeout"}
+
+    def _computeInfo(
+        self,
+    ) -> dict:
+        """
+        Дополнительная информация среды.
+        """
+
+        rain_mean = self._rain_sum / self.PYB_STEPS_PER_CTRL
+        return {
+            "termination_reason": self._termination_reason() if self.world is not None else None,
+            "rain_intensity": self.world_config.weather.rain_intensity,
+            "rain_force_z_n": float(rain_mean[0]),
+            "rain_torque_xy_nm": rain_mean[1:].tolist(),
+            "simulation_time": self._physics_ticks / self.PYB_FREQ,
+            "wind_velocity": self.world.wind.velocity(self._getDroneStateVector(0)[:3], self._physics_ticks / self.PYB_FREQ).tolist() if self.world is not None else [0., 0., 0.],
+            "metrics_directory": str(self.metrics.output_dir) if self.metrics.output_dir else None,
+            "target_position": (
+                self.target.tolist()
+            ),
+
+            "target_reached_count": (
+                self.target_reached_count
+            ),
+
+            "collision_count": (
+                self.collision_count
+            ),
+
+            "out_of_bounds_count": (
+                self.out_of_bounds_count
+            ),
+
+            "timeout_count": (
+                self.timeout_count
+            ),
+
+            "tilted_count": (
+                self.tilted_count
+            ),
+
+            "episode_count": (
+                self.episode_count
+            ),
+
+            "scenario": (
+                self.world_config.scenario
+            ),
+
+            "arena_size": list(
+                self.world_config.size
+            ),
+        }
+
+    def get_stats(
+        self,
+    ) -> dict:
+        """
+        Общая статистика всех эпизодов.
+        """
+
+        completed = (self.target_reached_count + self.collision_count + self.out_of_bounds_count
+                     + self.timeout_count + self.tilted_count)
+        return {
+            **self._computeInfo(),
+            "completed_episodes": completed,
+
+            "success_rate": (
+                self.target_reached_count
+                / max(
+                    1,
+                    completed,
+                )
+            ),
+        }
+
+    def _target_reached(
+        self,
+        drone_pos: np.ndarray,
+    ) -> bool:
+        """
+        Проверить достижение цели.
+        """
+
+        distance = float(
+            np.linalg.norm(
+                self.target
+                - drone_pos
+            )
+        )
+
+        return (
+            distance
+            <= 0.45
+        )
+
+    def _out_of_bounds(
+        self,
+        drone_pos: np.ndarray,
+    ) -> bool:
+        """
+        Проверить выход за границы арены.
+        """
+
+        x, y, z = (
+            drone_pos
+        )
+
+        return not (
+            0.0
+            <= x
+            <= self.arena_length
+
+            and 0.0
+            <= y
+            <= self.arena_width
+
+            and self.dangerous_height
+            <= z
+            <= self.arena_height
+        )
+
+    @staticmethod
+    def _too_tilted(
+        state: np.ndarray,
+    ) -> bool:
+        """
+        state[7:10]:
+            roll
+            pitch
+            yaw
+        """
+
+        roll = float(
+            state[7]
+        )
+
+        pitch = float(
+            state[8]
+        )
+
+        return (
+            abs(roll) > 0.6
+            or abs(pitch) > 0.6
+        )
+
+    def _has_collision(
+        self,
+        drone_pos: np.ndarray,
+    ) -> bool:
+        """
+        Проверить столкновение с объектом мира.
+
+        Base3DEnv больше не знает,
+        какие конкретно obstacle types существуют.
+        """
+
+        if self.world is None:
             return False
-    return False
-  
+
+        return self.world.check_collision(
+            position=drone_pos,
+            radius=(
+                self.drone_collision_radius
+            ),
+        )
+
+    def _minimum_obstacle_distance(
+        self,
+        drone_pos: np.ndarray,
+    ) -> float:
+        """
+        Расстояние до ближайшего препятствия.
+
+        Вычислением занимается SimulationWorld.
+        """
+
+        if self.world is None:
+            return float(
+                "inf"
+            )
+
+        return (
+            self.world
+            .distance_to_nearest_obstacle(
+                drone_pos
+            )
+        )
+
+    def _setup_target_marker(
+        self,
+    ) -> None:
+        """
+        Создать визуальный маркер цели.
+
+        Только GUI.
+        """
+
+        visual_shape = (
+            p.createVisualShape(
+                p.GEOM_SPHERE,
+
+                radius=0.25,
+
+                rgbaColor=[
+                    1.0,
+                    0.1,
+                    0.1,
+                    0.8,
+                ],
+
+                physicsClientId=(
+                    self.CLIENT
+                ),
+            )
+        )
+
+        self.target_id = (
+            p.createMultiBody(
+                baseMass=0.0,
+
+                baseVisualShapeIndex=(
+                    visual_shape
+                ),
+
+                basePosition=(
+                    self.target.tolist()
+                ),
+
+                physicsClientId=(
+                    self.CLIENT
+                ),
+            )
+        )
+
+    def _setup_camera(
+        self,
+    ) -> None:
+        """
+        Настроить обзор GUI.
+        """
+
+        center = [
+            self.arena_length
+            / 2.0,
+
+            self.arena_width
+            / 2.0,
+
+            min(
+                self.arena_height
+                / 2.0,
+                5.0,
+            ),
+        ]
+
+        distance = max(
+            3.0,
+
+            min(
+                35.0,
+
+                max(
+                    self.arena_length,
+                    self.arena_width,
+                )
+                * 0.8,
+            ),
+        )
+
+        p.resetDebugVisualizerCamera(
+            cameraDistance=distance,
+
+            cameraYaw=45.0,
+
+            cameraPitch=-35.0,
+
+            cameraTargetPosition=center,
+
+            physicsClientId=(
+                self.CLIENT
+            ),
+        )
